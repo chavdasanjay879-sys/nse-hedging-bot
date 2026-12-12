@@ -61,6 +61,9 @@ NO_TRADE_COOLDOWN = 300
 
 MARKET_START = dt_time(9, 15)
 
+# Do not enter immediately at the opening volatility.
+ENTRY_START = dt_time(9, 30)
+
 MARKET_END = dt_time(15, 30)
 
 SQUARE_OFF_TIME = dt_time(15, 15)
@@ -1117,6 +1120,8 @@ def analyze_option_chain(
             "put_oi": None,
             "call_change_oi": None,
             "put_change_oi": None,
+            "payload": None,
+            "fetched_at": None,
         }
 
     try:
@@ -1229,6 +1234,8 @@ def analyze_option_chain(
             "put_oi": put_oi,
             "call_change_oi": call_change,
             "put_change_oi": put_change,
+            "payload": payload,
+            "fetched_at": time.time(),
         }
 
     except Exception as exc:
@@ -1241,6 +1248,41 @@ def analyze_option_chain(
         return {
             "available": False
         }
+
+
+# ============================================================
+# REAL OPTION PREMIUM FROM THE EXISTING NSE OPTION-CHAIN SOURCE
+# No Black-Scholes/modelled premium is used for entries or P&L.
+# If a usable quote is unavailable, the bot must not enter.
+# ============================================================
+
+def get_option_ltp(option_data, strike, option_type):
+    if not option_data or not option_data.get("available"):
+        return None
+    payload = option_data.get("payload")
+    if not payload:
+        return None
+    try:
+        records = payload.get("records", {})
+        expiry_list = records.get("expiryDates", [])
+        if not expiry_list:
+            return None
+        expiry = expiry_list[0]
+        for row in records.get("data", []):
+            if row.get("expiryDate") != expiry:
+                continue
+            try:
+                if int(float(row.get("strikePrice", -1))) != int(strike):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            quote = row.get(option_type) or {}
+            ltp = float(quote.get("lastPrice", 0) or 0)
+            if ltp > 0:
+                return round(ltp, 2)
+    except Exception as exc:
+        print("Option LTP parse error:", exc)
+    return None
 
 
 # ============================================================
@@ -1285,13 +1327,13 @@ def choose_strategy(
                 "Premium environment too weak"
             )
 
-    # --------------------------------------------------------
-    # OPTION CHAIN SENTIMENT
-    # --------------------------------------------------------
+    # The existing public NSE option-chain endpoint covers NIFTY and
+    # BANKNIFTY here. SENSEX has no supported chain in this code.
+    # Never open a trade using estimated premiums.
+    if not option_data.get("available") or not option_data.get("payload"):
+        return ("NO_TRADE", "Real NSE option-chain quote unavailable")
 
-    pcr = option_data.get(
-        "pcr"
-    )
+    pcr = option_data.get("pcr")
 
     # --------------------------------------------------------
     # STRONG BULLISH
@@ -1385,115 +1427,14 @@ def choose_strategy(
 
 
 # ============================================================
-# PAPER OPTION PREMIUM
-#
-# IMPORTANT:
-# This is ONLY a fallback simulation model.
-# It is NOT claimed to be live market premium.
-# The engine marks the source as MODELLED.
-# ============================================================
-
-def model_option_premium(
-    spot,
-    strike,
-    option_type,
-    vix,
-    days_to_expiry=3
-):
-
-    if spot <= 0:
-        return None
-
-    if vix is None:
-        vix = 15.0
-
-    t = max(
-        days_to_expiry / 365,
-        1 / 365
-    )
-
-    sigma = max(
-        vix / 100,
-        0.08
-    )
-
-    r = 0.06
-
-    try:
-
-        d1 = (
-            math.log(
-                spot / strike
-            )
-            + (
-                r
-                + sigma ** 2 / 2
-            ) * t
-        ) / (
-            sigma
-            * math.sqrt(t)
-        )
-
-        d2 = (
-            d1
-            - sigma
-            * math.sqrt(t)
-        )
-
-        # Normal CDF without scipy.
-        def norm_cdf(x):
-
-            return (
-                0.5
-                * (
-                    1
-                    + math.erf(
-                        x / math.sqrt(2)
-                    )
-                )
-            )
-
-        if option_type == "CE":
-
-            premium = (
-                spot
-                * norm_cdf(d1)
-                - strike
-                * math.exp(-r * t)
-                * norm_cdf(d2)
-            )
-
-        else:
-
-            premium = (
-                strike
-                * math.exp(-r * t)
-                * norm_cdf(-d2)
-                - spot
-                * norm_cdf(-d1)
-            )
-
-        return round(
-            max(
-                premium,
-                0.05
-            ),
-            2
-        )
-
-    except Exception:
-
-        return None
-
-
-# ============================================================
 # BUILD HEDGED STRATEGY
 # ============================================================
 
 def build_strategy(
     symbol,
     analysis,
-    strategy
+    strategy,
+    option_data
 ):
 
     spot = analysis["spot"]
@@ -1533,19 +1474,9 @@ def build_strategy(
             - hedge
         )
 
-        sell_premium = model_option_premium(
-            spot,
-            sell_strike,
-            "PE",
-            vix
-        )
+        sell_premium = get_option_ltp(option_data, sell_strike, "PE")
 
-        buy_premium = model_option_premium(
-            spot,
-            buy_strike,
-            "PE",
-            vix
-        )
+        buy_premium = get_option_ltp(option_data, buy_strike, "PE")
 
         if (
             sell_premium is None
@@ -1591,19 +1522,9 @@ def build_strategy(
             + hedge
         )
 
-        sell_premium = model_option_premium(
-            spot,
-            sell_strike,
-            "CE",
-            vix
-        )
+        sell_premium = get_option_ltp(option_data, sell_strike, "CE")
 
-        buy_premium = model_option_premium(
-            spot,
-            buy_strike,
-            "CE",
-            vix
-        )
+        buy_premium = get_option_ltp(option_data, buy_strike, "CE")
 
         if (
             sell_premium is None
@@ -1659,33 +1580,13 @@ def build_strategy(
             - hedge
         )
 
-        sell_ce_premium = model_option_premium(
-            spot,
-            sell_ce,
-            "CE",
-            vix
-        )
+        sell_ce_premium = get_option_ltp(option_data, sell_ce, "CE")
 
-        buy_ce_premium = model_option_premium(
-            spot,
-            buy_ce,
-            "CE",
-            vix
-        )
+        buy_ce_premium = get_option_ltp(option_data, buy_ce, "CE")
 
-        sell_pe_premium = model_option_premium(
-            spot,
-            sell_pe,
-            "PE",
-            vix
-        )
+        sell_pe_premium = get_option_ltp(option_data, sell_pe, "PE")
 
-        buy_pe_premium = model_option_premium(
-            spot,
-            buy_pe,
-            "PE",
-            vix
-        )
+        buy_pe_premium = get_option_ltp(option_data, buy_pe, "PE")
 
         if any(
             x is None
@@ -1820,7 +1721,7 @@ def build_strategy(
             else 0
         ),
 
-        "premium_source": "MODELLED"
+        "premium_source": "NSE_OPTION_CHAIN_LTP"
     }
 
 
@@ -1831,47 +1732,28 @@ def build_strategy(
 def calculate_strategy_pnl(
     trade,
     current_spot,
-    vix
+    vix,
+    option_data=None
 ):
-
-    total = 0.0
-
-    lot = trade["lot_size"]
-
-    for leg in trade["legs"]:
-
-        current_premium = model_option_premium(
-            current_spot,
-            leg["strike"],
-            leg["type"],
-            vix
+    if option_data is None:
+        option_data = analyze_option_chain(
+            trade.get("symbol", "NIFTY 50"), current_spot
         )
-
+    total = 0.0
+    lot = trade["lot_size"]
+    for leg in trade["legs"]:
+        current_premium = get_option_ltp(
+            option_data, leg["strike"], leg["type"]
+        )
+        # Missing quote means P&L is unknown; do not invent a mark.
         if current_premium is None:
-            continue
-
+            return None
         entry = leg["premium"]
-
         if leg["action"] == "SELL":
-
-            pnl = (
-                entry
-                - current_premium
-            ) * lot
-
+            total += (entry - current_premium) * lot
         else:
-
-            pnl = (
-                current_premium
-                - entry
-            ) * lot
-
-        total += pnl
-
-    return round(
-        total,
-        2
-    )
+            total += (current_premium - entry) * lot
+    return round(total, 2)
 
 
 # ============================================================
@@ -1900,7 +1782,7 @@ class AdvancedHedgingBot:
         self.profit_lock_triggered_at = 0.0
         self.profit_peak = 0.0
         self.profit_lock_alert_sent = False
-
+        self.profit_lock_exit_sent = False
         self.last_update_id = 0
 
         self.last_trade_time = {}
@@ -1908,6 +1790,8 @@ class AdvancedHedgingBot:
         self.last_status_time = time.time()
 
         self.squared_off_today = False
+        self.daily_loss_limit_hit = False
+        self.data_warning_sent = False
 
         self.trade_date = (
             datetime.now(IST).date()
@@ -1971,8 +1855,11 @@ class AdvancedHedgingBot:
             self.profit_lock_triggered_at = 0.0
             self.profit_peak = 0.0
             self.profit_lock_alert_sent = False
+            self.profit_lock_exit_sent = False
 
             self.squared_off_today = False
+            self.daily_loss_limit_hit = False
+            self.data_warning_sent = False
 
             for symbol in self.positions:
 
@@ -1999,10 +1886,16 @@ class AdvancedHedgingBot:
     ):
 
         if self.profit_lock_active:
+            return False, "Profit lock active for today"
 
-            return False, (
-                "Profit lock active for today"
-            )
+        if self.daily_loss_limit_hit:
+            return False, "Daily loss limit hit; trading stopped for today"
+
+        if any(
+            self.positions[name]["active"]
+            for name in INDEX_CONFIG
+        ):
+            return False, "One position already active; one index at a time"
 
         if (
             self.daily_realized_pnl
@@ -2047,8 +1940,11 @@ class AdvancedHedgingBot:
         symbol
     ):
 
-        if self.positions[symbol]["active"]:
+        if any(self.positions[name]["active"] for name in INDEX_CONFIG):
+            return
 
+        if datetime.now(IST).time() < ENTRY_START:
+            print(f"{symbol}: waiting until {ENTRY_START.strftime('%H:%M')} for opening analysis")
             return
 
         allowed, reason = (
@@ -2112,7 +2008,8 @@ class AdvancedHedgingBot:
         trade = build_strategy(
             symbol,
             analysis,
-            strategy
+            strategy,
+            option_data
         )
 
         if trade is None:
@@ -2157,9 +2054,8 @@ class AdvancedHedgingBot:
         # SAVE
         # ----------------------------------------------------
 
-        trade["entry_time"] = (
-            datetime.now(IST)
-        )
+        trade["symbol"] = symbol
+        trade["entry_time"] = datetime.now(IST)
 
         trade["regime"] = (
             analysis["regime"]
@@ -2244,7 +2140,7 @@ class AdvancedHedgingBot:
             f"📐 *R:R:* "
             f"`{trade['risk_reward']}`\n\n"
             "⚠️ *Mode:* PAPER TRADING\n"
-            "⚠️ Premium source: MODELLED\n"
+            "📡 Premium source: NSE option-chain LTP (availability dependent)\n"
             f"⏱️ `{datetime.now(IST).strftime('%I:%M:%S %p')}`"
         )
 
@@ -2277,11 +2173,12 @@ class AdvancedHedgingBot:
             else:
                 spot = trade["spot"]
 
-            total += calculate_strategy_pnl(
-                trade,
-                spot,
-                get_india_vix()
-            )
+            option_data = analyze_option_chain(symbol, spot)
+            pnl = calculate_strategy_pnl(trade, spot, get_india_vix(), option_data)
+            if pnl is None:
+                print(f"{symbol}: current option quote missing; total running P&L unavailable")
+                return None
+            total += pnl
 
         return round(total, 2)
 
@@ -2294,8 +2191,8 @@ class AdvancedHedgingBot:
 
         running_pnl = self.get_running_pnl()
 
-        # No active position = nothing to lock.
-        if running_pnl == 0.0:
+        # No active position or missing option quote.
+        if running_pnl is None or running_pnl == 0.0:
             return False
 
         # Activate the lock when total open profit reaches ₹5,000.
@@ -2344,6 +2241,10 @@ class AdvancedHedgingBot:
             return False
 
         running_pnl = self.get_running_pnl()
+
+        # Missing option quotes return no reliable P&L; do not act on a fabricated value.
+        if running_pnl is None:
+            return False
 
         # TRAILING PROFIT LOCK: floor only moves upward.
         if running_pnl > self.profit_peak:
@@ -2446,11 +2347,12 @@ class AdvancedHedgingBot:
 
             vix = get_india_vix()
 
-            pnl = calculate_strategy_pnl(
-                trade,
-                current_spot,
-                vix
-            )
+            option_data = analyze_option_chain(symbol, current_spot)
+            pnl = calculate_strategy_pnl(trade, current_spot, vix, option_data)
+            if pnl is None:
+                lines.append("  P&L: UNAVAILABLE — option quote missing")
+                lines.append("")
+                continue
 
             running_pnl += pnl
 
@@ -2621,10 +2523,9 @@ class AdvancedHedgingBot:
 
             current_running += (
                 calculate_strategy_pnl(
-                    trade,
-                    spot,
-                    get_india_vix()
-                )
+                    trade, spot, get_india_vix(),
+                    analyze_option_chain(symbol, spot)
+                ) or 0.0
             )
 
         remaining_loss = max(
@@ -2697,10 +2598,12 @@ class AdvancedHedgingBot:
                 spot = trade["spot"]
 
             pnl = calculate_strategy_pnl(
-                trade,
-                spot,
-                get_india_vix()
+                trade, spot, get_india_vix(),
+                analyze_option_chain(symbol, spot)
             )
+            if pnl is None:
+                pnl = 0.0
+                report.append(f"⚠️ {symbol}: closing mark unavailable; P&L marked 0 pending quote")
 
             total_day_pnl += pnl
 
@@ -2988,7 +2891,9 @@ class AdvancedHedgingBot:
             "🚫 Naked Selling: OFF\n"
             "🧠 Multi-Factor Analysis: ON\n"
             "🌡️ India VIX Filter: ON\n"
-            "📊 Option-Chain Sentiment: ON when available\n"
+            "📊 Option-Chain Sentiment: REQUIRED\n"
+            "⏳ Opening observation: until 09:30 IST\n"
+            "🎯 Maximum active index: ONE\n"
             "🧯 Risk Protection: ON\n"
             f"🔒 Profit Lock: ₹{PROFIT_LOCK_TRIGGER:,.0f} → ₹{PROFIT_LOCK_AMOUNT:,.0f}\n"
             "📡 Telegram Listener: ON\n"
@@ -3038,19 +2943,31 @@ class AdvancedHedgingBot:
                         )
 
                     # --------------------------------------------
-                    # DAILY LOSS STOP
+                    # DAILY LOSS STOP: realized + open P&L
                     # --------------------------------------------
+                    open_pnl = self.get_running_pnl()
+                    if open_pnl is None:
+                        if not self.data_warning_sent:
+                            send_telegram(
+                                "⚠️ *OPTION DATA UNAVAILABLE*\n\n"
+                                "Current option-chain quote missing. P&L and risk checks cannot be trusted. "
+                                "New entries are paused until valid quotes return."
+                            )
+                            self.data_warning_sent = True
+                    else:
+                        self.data_warning_sent = False
+                        combined_day_pnl = self.daily_realized_pnl + open_pnl
+                        if combined_day_pnl <= -MAX_DAILY_LOSS:
+                            self.daily_loss_limit_hit = True
+                            send_telegram(
+                                "🚨 *DAILY LOSS LIMIT HIT*\n\n"
+                                f"Realized: ₹{self.daily_realized_pnl:,.2f}\n"
+                                f"Open P&L: ₹{open_pnl:,.2f}\n"
+                                "Closing all paper positions and stopping entries for today."
+                            )
+                            self.close_all_positions(reason="DAILY LOSS LIMIT")
 
-                    if (
-                        self.daily_realized_pnl
-                        <= -MAX_DAILY_LOSS
-                    ):
-
-                        print(
-                            "Daily loss limit reached."
-                        )
-
-                    elif not self.profit_lock_active:
+                    if not self.profit_lock_active and not self.daily_loss_limit_hit:
 
                         # ----------------------------------------
                         # SYMBOL SCAN
