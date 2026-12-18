@@ -14,7 +14,7 @@ from flask import Flask
 
 # ============================================================
 # ADVANCED OPTIONS SELLING + MANDATORY HEDGING ENGINE
-# PAPER TRADING ONLY (WITH 10-MIN OPEN WAIT & 10-MIN CONFIRMATION)
+# PAPER TRADING ONLY (INSTANT ENTRY MODE - NO WAIT)
 # ============================================================
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -56,8 +56,8 @@ NO_TRADE_COOLDOWN = 300
 
 MARKET_START = dt_time(9, 15)
 
-# Wait 10 minutes after market open before taking any new trade
-ENTRY_START_TIME = dt_time(9, 25)
+# Opening wait disabled: allow entries right from 9:15 AM
+ENTRY_START_TIME = dt_time(9, 15)
 
 MARKET_END = dt_time(15, 30)
 
@@ -66,10 +66,9 @@ SQUARE_OFF_TIME = dt_time(15, 15)
 # ------------------------------------------------------------
 # DIRECTION CONFIRMATION SETTINGS (ANTI-FAKEOUT)
 # ------------------------------------------------------------
-# Signal must hold the same direction/strategy for 10 minutes (600s)
-# across at least 5 checks before entering a trade.
-CONFIRMATION_SECONDS = 600
-MIN_CONFIRMATION_CHECKS = 5
+# Confirmation wait disabled: enter immediately on signal
+CONFIRMATION_SECONDS = 0
+MIN_CONFIRMATION_CHECKS = 1
 
 
 # ============================================================
@@ -1685,8 +1684,8 @@ class AdvancedHedgingBot:
         send_telegram(
             "🌅 *NEW TRADING DAY*\n\n"
             f"📅 `{today.strftime('%d-%m-%Y')}`\n"
-            "⏳ Opening observation: 9:15 AM – 9:25 AM\n"
-            "🛡️ Signal confirmation: 10 min hold before entry\n"
+            "⚡ Instant entry: 9:15 AM – 3:15 PM\n"
+            "⚡ Signal confirmation: OFF (Instant Entry)\n"
             "📊 Paper trading mode."
         )
 
@@ -2172,8 +2171,8 @@ class AdvancedHedgingBot:
                             "• `/signal nifty`\n"
                             "• `/signal banknifty`\n"
                             "• `/signal sensex`\n\n"
-                            "⏳ Opening wait: 9:15–9:25 AM\n"
-                            "⏱️ Direction confirm: 10 min\n"
+                            "⚡ Entry window: 9:15 AM–3:15 PM\n"
+                            "⚡ Direction confirm: OFF (Instant)\n"
                             "🛡️ Mandatory hedging ON\n"
                             "📊 Paper trading ON"
                         )
@@ -2190,8 +2189,8 @@ class AdvancedHedgingBot:
         send_telegram(
             "🚀 *ADVANCED OPTIONS SELLING ENGINE LIVE*\n\n"
             "🛡️ Mandatory Hedging: ON\n"
-            "⏳ Opening Wait: 9:15–9:25 AM (10 min)\n"
-            "⏱️ Signal Confirmation: 10 min (anti-fakeout)\n"
+            "⚡ Opening Wait: OFF (Starts 9:15 AM)\n"
+            "⚡ Signal Confirmation: OFF (Instant Entry)\n"
             "🕯️ Closed 5m Candle Analysis: ON\n"
             "🧠 Multi-Factor Analysis: ON\n"
             "🌡️ India VIX Filter: ON\n"
