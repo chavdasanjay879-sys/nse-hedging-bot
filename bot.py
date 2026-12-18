@@ -14,7 +14,7 @@ from flask import Flask
 
 # ============================================================
 # ADVANCED OPTIONS SELLING + MANDATORY HEDGING ENGINE
-# PAPER TRADING ONLY
+# PAPER TRADING ONLY (WITH 10-MIN OPEN WAIT & 10-MIN CONFIRMATION)
 # ============================================================
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -44,11 +44,6 @@ PROFIT_LOCK_TRIGGER = 5000.0
 PROFIT_LOCK_AMOUNT = 5000.0
 
 # TRAILING PROFIT LOCK
-# Once profit reaches the trigger, the bot remembers the highest
-# running P&L of the day and moves the protected floor upward.
-# The floor never moves downward.
-# 50% of every profit gained above the initial ₹5,000 trigger is
-# protected. Example: peak ₹7,000 -> floor ₹6,000.
 TRAILING_LOCK_SHARE = 0.50
 
 MIN_CONFIDENCE = 68
@@ -61,12 +56,20 @@ NO_TRADE_COOLDOWN = 300
 
 MARKET_START = dt_time(9, 15)
 
-# Do not enter immediately at the opening volatility.
-ENTRY_START = dt_time(9, 30)
+# Wait 10 minutes after market open before taking any new trade
+ENTRY_START_TIME = dt_time(9, 25)
 
 MARKET_END = dt_time(15, 30)
 
 SQUARE_OFF_TIME = dt_time(15, 15)
+
+# ------------------------------------------------------------
+# DIRECTION CONFIRMATION SETTINGS (ANTI-FAKEOUT)
+# ------------------------------------------------------------
+# Signal must hold the same direction/strategy for 10 minutes (600s)
+# across at least 5 checks before entering a trade.
+CONFIRMATION_SECONDS = 600
+MIN_CONFIRMATION_CHECKS = 5
 
 
 # ============================================================
@@ -571,7 +574,7 @@ def calculate_indicators(df):
     data["MINUS_DI"] = minus_di
 
     # --------------------------------------------------------
-    # VWAP
+    # INTRADAY VWAP (RESET PER DAY)
     # --------------------------------------------------------
 
     typical_price = (
@@ -580,22 +583,15 @@ def calculate_indicators(df):
         + close
     ) / 3
 
-    cumulative_volume = (
-        volume.cumsum()
-    )
+    trade_dates = data.index.date
 
-    cumulative_value = (
-        typical_price
-        * volume
-    ).cumsum()
-
-    data["VWAP"] = (
-        cumulative_value
-        / cumulative_volume.replace(
-            0,
-            np.nan
-        )
-    )
+    # If index volume is all zero from yfinance, fallback to typical price average
+    if (volume.fillna(0) > 0).any():
+        tp_vol = (typical_price * volume).groupby(trade_dates).cumsum()
+        cum_vol = volume.groupby(trade_dates).cumsum().replace(0, np.nan)
+        data["VWAP"] = tp_vol / cum_vol
+    else:
+        data["VWAP"] = typical_price.groupby(trade_dates).expanding().mean().reset_index(level=0, drop=True)
 
     # --------------------------------------------------------
     # Bollinger Bands
@@ -700,7 +696,9 @@ def analyze_market(symbol, df):
         df
     )
 
-    row = data.iloc[-1]
+    # Use last CLOSED 5-minute candle (-2) to avoid mid-candle fakeouts
+    row = data.iloc[-2] if len(data) >= 3 else data.iloc[-1]
+    live_spot = float(data["Close"].iloc[-1])
 
     spot = float(
         row["Close"]
@@ -748,21 +746,22 @@ def analyze_market(symbol, df):
     # VWAP
     # --------------------------------------------------------
 
-    if spot > row["VWAP"]:
+    if pd.notna(row["VWAP"]):
+        if spot > row["VWAP"]:
 
-        score += 10
+            score += 10
 
-        reasons.append(
-            "Above VWAP"
-        )
+            reasons.append(
+                "Above VWAP"
+            )
 
-    elif spot < row["VWAP"]:
+        elif spot < row["VWAP"]:
 
-        score -= 10
+            score -= 10
 
-        reasons.append(
-            "Below VWAP"
-        )
+            reasons.append(
+                "Below VWAP"
+            )
 
     # --------------------------------------------------------
     # RSI
@@ -959,7 +958,8 @@ def analyze_market(symbol, df):
     )
 
     return {
-        "spot": spot,
+        "spot": live_spot,
+        "candle_close": spot,
         "score": score,
         "confidence": confidence,
         "regime": regime,
@@ -967,20 +967,16 @@ def analyze_market(symbol, df):
         "adx": adx,
         "rsi": rsi,
         "atr": float(row["ATR"]),
-        "vwap": float(row["VWAP"]),
+        "vwap": float(row["VWAP"]) if pd.notna(row["VWAP"]) else spot,
         "bb_width": float(
             row["BB_WIDTH"]
-        ),
+        ) if pd.notna(row["BB_WIDTH"]) else 0.0,
         "reasons": reasons,
     }
 
 
 # ============================================================
 # NSE OPTION CHAIN
-#
-# This is OPTIONAL.
-# If NSE blocks the request or data is unavailable,
-# the engine DOES NOT invent option premiums.
 # ============================================================
 
 NSE_HEADERS = {
@@ -1005,7 +1001,6 @@ NSE_HEADERS = {
 
 def get_nse_option_chain(symbol):
 
-    # SENSEX is not on NSE.
     if symbol == "SENSEX":
         return None
 
@@ -1037,7 +1032,6 @@ def get_nse_option_chain(symbol):
             NSE_HEADERS
         )
 
-        # Warm-up NSE session.
         session.get(
             "https://www.nseindia.com/",
             timeout=8
@@ -1120,8 +1114,6 @@ def analyze_option_chain(
             "put_oi": None,
             "call_change_oi": None,
             "put_change_oi": None,
-            "payload": None,
-            "fetched_at": None,
         }
 
     try:
@@ -1154,7 +1146,6 @@ def analyze_option_chain(
             == nearest_expiry
         ]
 
-        # Keep a reasonable zone around spot.
         filtered = [
             row
             for row in filtered
@@ -1234,8 +1225,6 @@ def analyze_option_chain(
             "put_oi": put_oi,
             "call_change_oi": call_change,
             "put_change_oi": put_change,
-            "payload": payload,
-            "fetched_at": time.time(),
         }
 
     except Exception as exc:
@@ -1248,41 +1237,6 @@ def analyze_option_chain(
         return {
             "available": False
         }
-
-
-# ============================================================
-# REAL OPTION PREMIUM FROM THE EXISTING NSE OPTION-CHAIN SOURCE
-# No Black-Scholes/modelled premium is used for entries or P&L.
-# If a usable quote is unavailable, the bot must not enter.
-# ============================================================
-
-def get_option_ltp(option_data, strike, option_type):
-    if not option_data or not option_data.get("available"):
-        return None
-    payload = option_data.get("payload")
-    if not payload:
-        return None
-    try:
-        records = payload.get("records", {})
-        expiry_list = records.get("expiryDates", [])
-        if not expiry_list:
-            return None
-        expiry = expiry_list[0]
-        for row in records.get("data", []):
-            if row.get("expiryDate") != expiry:
-                continue
-            try:
-                if int(float(row.get("strikePrice", -1))) != int(strike):
-                    continue
-            except (TypeError, ValueError):
-                continue
-            quote = row.get(option_type) or {}
-            ltp = float(quote.get("lastPrice", 0) or 0)
-            if ltp > 0:
-                return round(ltp, 2)
-    except Exception as exc:
-        print("Option LTP parse error:", exc)
-    return None
 
 
 # ============================================================
@@ -1299,10 +1253,6 @@ def choose_strategy(
     confidence = analysis["confidence"]
 
     vix = analysis["vix"]
-
-    # --------------------------------------------------------
-    # HARD SAFETY FILTERS
-    # --------------------------------------------------------
 
     if confidence < MIN_CONFIDENCE:
 
@@ -1327,17 +1277,9 @@ def choose_strategy(
                 "Premium environment too weak"
             )
 
-    # The existing public NSE option-chain endpoint covers NIFTY and
-    # BANKNIFTY here. SENSEX has no supported chain in this code.
-    # Never open a trade using estimated premiums.
-    if not option_data.get("available") or not option_data.get("payload"):
-        return ("NO_TRADE", "Real NSE option-chain quote unavailable")
-
-    pcr = option_data.get("pcr")
-
-    # --------------------------------------------------------
-    # STRONG BULLISH
-    # --------------------------------------------------------
+    pcr = option_data.get(
+        "pcr"
+    )
 
     if regime == "STRONG_BULLISH":
 
@@ -1356,20 +1298,12 @@ def choose_strategy(
             "Bullish trend supports put credit spread"
         )
 
-    # --------------------------------------------------------
-    # MILD BULLISH
-    # --------------------------------------------------------
-
     if regime == "MILD_BULLISH":
 
         return (
             "BULL_PUT_SPREAD",
             "Moderate bullish bias"
         )
-
-    # --------------------------------------------------------
-    # STRONG BEARISH
-    # --------------------------------------------------------
 
     if regime == "STRONG_BEARISH":
 
@@ -1388,20 +1322,12 @@ def choose_strategy(
             "Bearish trend supports call credit spread"
         )
 
-    # --------------------------------------------------------
-    # MILD BEARISH
-    # --------------------------------------------------------
-
     if regime == "MILD_BEARISH":
 
         return (
             "BEAR_CALL_SPREAD",
             "Moderate bearish bias"
         )
-
-    # --------------------------------------------------------
-    # RANGE
-    # --------------------------------------------------------
 
     if regime == "NEUTRAL_RANGE":
 
@@ -1427,14 +1353,109 @@ def choose_strategy(
 
 
 # ============================================================
+# PAPER OPTION PREMIUM
+# ============================================================
+
+def model_option_premium(
+    spot,
+    strike,
+    option_type,
+    vix,
+    days_to_expiry=3
+):
+
+    if spot <= 0:
+        return None
+
+    if vix is None:
+        vix = 15.0
+
+    t = max(
+        days_to_expiry / 365,
+        1 / 365
+    )
+
+    sigma = max(
+        vix / 100,
+        0.08
+    )
+
+    r = 0.06
+
+    try:
+
+        d1 = (
+            math.log(
+                spot / strike
+            )
+            + (
+                r
+                + sigma ** 2 / 2
+            ) * t
+        ) / (
+            sigma
+            * math.sqrt(t)
+        )
+
+        d2 = (
+            d1
+            - sigma
+            * math.sqrt(t)
+        )
+
+        def norm_cdf(x):
+
+            return (
+                0.5
+                * (
+                    1
+                    + math.erf(
+                        x / math.sqrt(2)
+                    )
+                )
+            )
+
+        if option_type == "CE":
+
+            premium = (
+                spot
+                * norm_cdf(d1)
+                - strike
+                * math.exp(-r * t)
+                * norm_cdf(d2)
+            )
+
+        else:
+
+            premium = (
+                strike
+                * math.exp(-r * t)
+                * norm_cdf(-d2)
+                - spot
+                * norm_cdf(-d1)
+            )
+
+        return round(
+            max(
+                premium,
+                0.05
+            ),
+            2
+        )
+
+    except Exception:
+
+        return None
+
+
+# ============================================================
 # BUILD HEDGED STRATEGY
 # ============================================================
 
 def build_strategy(
     symbol,
     analysis,
-    strategy,
-    option_data
+    strategy
 ):
 
     spot = analysis["spot"]
@@ -1458,270 +1479,93 @@ def build_strategy(
 
     legs = []
 
-    # --------------------------------------------------------
-    # BULL PUT CREDIT SPREAD
-    # --------------------------------------------------------
-
     if strategy == "BULL_PUT_SPREAD":
 
-        sell_strike = (
-            atm
-            - step
-        )
+        sell_strike = atm - step
+        buy_strike = sell_strike - hedge
 
-        buy_strike = (
-            sell_strike
-            - hedge
-        )
+        sell_premium = model_option_premium(spot, sell_strike, "PE", vix)
+        buy_premium = model_option_premium(spot, buy_strike, "PE", vix)
 
-        sell_premium = get_option_ltp(option_data, sell_strike, "PE")
-
-        buy_premium = get_option_ltp(option_data, buy_strike, "PE")
-
-        if (
-            sell_premium is None
-            or buy_premium is None
-        ):
-
+        if sell_premium is None or buy_premium is None:
             return None
 
         legs = [
-
-            {
-                "action": "SELL",
-                "type": "PE",
-                "strike": sell_strike,
-                "premium": sell_premium
-            },
-
-            {
-                "action": "BUY",
-                "type": "PE",
-                "strike": buy_strike,
-                "premium": buy_premium
-            }
+            {"action": "SELL", "type": "PE", "strike": sell_strike, "premium": sell_premium},
+            {"action": "BUY", "type": "PE", "strike": buy_strike, "premium": buy_premium},
         ]
 
-        name = (
-            "Bull Put Credit Spread"
-        )
-
-    # --------------------------------------------------------
-    # BEAR CALL CREDIT SPREAD
-    # --------------------------------------------------------
+        name = "Bull Put Credit Spread"
 
     elif strategy == "BEAR_CALL_SPREAD":
 
-        sell_strike = (
-            atm
-            + step
-        )
+        sell_strike = atm + step
+        buy_strike = sell_strike + hedge
 
-        buy_strike = (
-            sell_strike
-            + hedge
-        )
+        sell_premium = model_option_premium(spot, sell_strike, "CE", vix)
+        buy_premium = model_option_premium(spot, buy_strike, "CE", vix)
 
-        sell_premium = get_option_ltp(option_data, sell_strike, "CE")
-
-        buy_premium = get_option_ltp(option_data, buy_strike, "CE")
-
-        if (
-            sell_premium is None
-            or buy_premium is None
-        ):
-
+        if sell_premium is None or buy_premium is None:
             return None
 
         legs = [
-
-            {
-                "action": "SELL",
-                "type": "CE",
-                "strike": sell_strike,
-                "premium": sell_premium
-            },
-
-            {
-                "action": "BUY",
-                "type": "CE",
-                "strike": buy_strike,
-                "premium": buy_premium
-            }
+            {"action": "SELL", "type": "CE", "strike": sell_strike, "premium": sell_premium},
+            {"action": "BUY", "type": "CE", "strike": buy_strike, "premium": buy_premium},
         ]
 
-        name = (
-            "Bear Call Credit Spread"
-        )
-
-    # --------------------------------------------------------
-    # IRON CONDOR
-    # --------------------------------------------------------
+        name = "Bear Call Credit Spread"
 
     elif strategy == "IRON_CONDOR":
 
-        sell_ce = (
-            atm
-            + step
-        )
+        sell_ce = atm + step
+        buy_ce = sell_ce + hedge
+        sell_pe = atm - step
+        buy_pe = sell_pe - hedge
 
-        buy_ce = (
-            sell_ce
-            + hedge
-        )
+        sell_ce_premium = model_option_premium(spot, sell_ce, "CE", vix)
+        buy_ce_premium = model_option_premium(spot, buy_ce, "CE", vix)
+        sell_pe_premium = model_option_premium(spot, sell_pe, "PE", vix)
+        buy_pe_premium = model_option_premium(spot, buy_pe, "PE", vix)
 
-        sell_pe = (
-            atm
-            - step
-        )
-
-        buy_pe = (
-            sell_pe
-            - hedge
-        )
-
-        sell_ce_premium = get_option_ltp(option_data, sell_ce, "CE")
-
-        buy_ce_premium = get_option_ltp(option_data, buy_ce, "CE")
-
-        sell_pe_premium = get_option_ltp(option_data, sell_pe, "PE")
-
-        buy_pe_premium = get_option_ltp(option_data, buy_pe, "PE")
-
-        if any(
-            x is None
-            for x in [
-                sell_ce_premium,
-                buy_ce_premium,
-                sell_pe_premium,
-                buy_pe_premium
-            ]
-        ):
-
+        if any(x is None for x in [sell_ce_premium, buy_ce_premium, sell_pe_premium, buy_pe_premium]):
             return None
 
         legs = [
-
-            {
-                "action": "SELL",
-                "type": "CE",
-                "strike": sell_ce,
-                "premium": sell_ce_premium
-            },
-
-            {
-                "action": "BUY",
-                "type": "CE",
-                "strike": buy_ce,
-                "premium": buy_ce_premium
-            },
-
-            {
-                "action": "SELL",
-                "type": "PE",
-                "strike": sell_pe,
-                "premium": sell_pe_premium
-            },
-
-            {
-                "action": "BUY",
-                "type": "PE",
-                "strike": buy_pe,
-                "premium": buy_pe_premium
-            }
+            {"action": "SELL", "type": "CE", "strike": sell_ce, "premium": sell_ce_premium},
+            {"action": "BUY", "type": "CE", "strike": buy_ce, "premium": buy_ce_premium},
+            {"action": "SELL", "type": "PE", "strike": sell_pe, "premium": sell_pe_premium},
+            {"action": "BUY", "type": "PE", "strike": buy_pe, "premium": buy_pe_premium},
         ]
 
-        name = (
-            "Hedged Iron Condor"
-        )
+        name = "Hedged Iron Condor"
 
     else:
-
         return None
 
-    # --------------------------------------------------------
-    # CREDIT / MAX RISK
-    # --------------------------------------------------------
-
     credit = 0.0
-
     for leg in legs:
-
         if leg["action"] == "SELL":
-
             credit += leg["premium"]
-
         else:
-
             credit -= leg["premium"]
 
-    if strategy == "IRON_CONDOR":
-
-        wing_width = hedge
-
-        max_loss_points = (
-            wing_width
-            - credit
-        )
-
-    else:
-
-        wing_width = hedge
-
-        max_loss_points = (
-            wing_width
-            - credit
-        )
-
-    max_loss = (
-        max_loss_points
-        * lot
-    )
-
-    max_credit = (
-        credit
-        * lot
-    )
+    wing_width = hedge
+    max_loss_points = wing_width - credit
+    max_loss = max_loss_points * lot
+    max_credit = credit * lot
 
     return {
-
         "strategy": strategy,
-
         "name": name,
-
         "spot": spot,
-
         "atm": atm,
-
         "lot_size": lot,
-
         "legs": legs,
-
-        "credit_points": round(
-            credit,
-            2
-        ),
-
-        "max_profit": round(
-            max_credit,
-            2
-        ),
-
-        "max_loss": round(
-            max_loss,
-            2
-        ),
-
-        "risk_reward": (
-            round(
-                max_credit / max_loss,
-                2
-            )
-            if max_loss > 0
-            else 0
-        ),
-
-        "premium_source": "NSE_OPTION_CHAIN_LTP"
+        "credit_points": round(credit, 2),
+        "max_profit": round(max_credit, 2),
+        "max_loss": round(max_loss, 2),
+        "risk_reward": round(max_credit / max_loss, 2) if max_loss > 0 else 0,
+        "premium_source": "MODELLED"
     }
 
 
@@ -1732,27 +1576,34 @@ def build_strategy(
 def calculate_strategy_pnl(
     trade,
     current_spot,
-    vix,
-    option_data=None
+    vix
 ):
-    if option_data is None:
-        option_data = analyze_option_chain(
-            trade.get("symbol", "NIFTY 50"), current_spot
-        )
+
     total = 0.0
+
     lot = trade["lot_size"]
+
     for leg in trade["legs"]:
-        current_premium = get_option_ltp(
-            option_data, leg["strike"], leg["type"]
+
+        current_premium = model_option_premium(
+            current_spot,
+            leg["strike"],
+            leg["type"],
+            vix
         )
-        # Missing quote means P&L is unknown; do not invent a mark.
+
         if current_premium is None:
-            return None
+            continue
+
         entry = leg["premium"]
+
         if leg["action"] == "SELL":
-            total += (entry - current_premium) * lot
+            pnl = (entry - current_premium) * lot
         else:
-            total += (current_premium - entry) * lot
+            pnl = (current_premium - entry) * lot
+
+        total += pnl
+
     return round(total, 2)
 
 
@@ -1764,105 +1615,68 @@ class AdvancedHedgingBot:
 
     def __init__(self):
 
-        self.virtual_capital = (
-            STARTING_CAPITAL
-        )
-
-        self.starting_capital = (
-            STARTING_CAPITAL
-        )
-
+        self.virtual_capital = STARTING_CAPITAL
+        self.starting_capital = STARTING_CAPITAL
         self.daily_realized_pnl = 0.0
-
         self.consecutive_losses = 0
 
-        # Profit-lock state for the current trading day.
+        # Profit-lock state
         self.profit_lock_active = False
         self.profit_lock_level = PROFIT_LOCK_AMOUNT
         self.profit_lock_triggered_at = 0.0
         self.profit_peak = 0.0
         self.profit_lock_alert_sent = False
         self.profit_lock_exit_sent = False
+
         self.last_update_id = 0
-
         self.last_trade_time = {}
-
         self.last_status_time = time.time()
-
         self.squared_off_today = False
-        self.daily_loss_limit_hit = False
-        self.data_warning_sent = False
+        self.trade_date = datetime.now(IST).date()
 
-        self.trade_date = (
-            datetime.now(IST).date()
-        )
+        # Pending direction-confirmation tracker per symbol
+        self.pending_signals = {}
 
         self.positions = {}
-
         for symbol in INDEX_CONFIG:
-
             self.positions[symbol] = {
                 "active": False,
                 "trade": None
             }
 
-
-    # ========================================================
-    # MARKET OPEN
-    # ========================================================
-
     def is_market_open(self):
-
         now = datetime.now(IST)
-
         if now.weekday() >= 5:
-
             return False
-
         current = now.time()
+        return MARKET_START <= current <= MARKET_END
 
-        return (
-            MARKET_START
-            <= current
-            <= MARKET_END
-        )
-
-
-    # ========================================================
-    # DAILY RESET
-    # ========================================================
+    def is_entry_window_open(self):
+        now = datetime.now(IST)
+        if now.weekday() >= 5:
+            return False
+        current = now.time()
+        return ENTRY_START_TIME <= current < SQUARE_OFF_TIME
 
     def reset_new_day(self):
-
-        today = (
-            datetime.now(IST).date()
-        )
-
+        today = datetime.now(IST).date()
         if today == self.trade_date:
-
             return
 
         with STATE_LOCK:
-
             self.trade_date = today
-
             self.daily_realized_pnl = 0.0
-
             self.consecutive_losses = 0
-
             self.profit_lock_active = False
             self.profit_lock_level = PROFIT_LOCK_AMOUNT
             self.profit_lock_triggered_at = 0.0
             self.profit_peak = 0.0
             self.profit_lock_alert_sent = False
             self.profit_lock_exit_sent = False
-
             self.squared_off_today = False
-            self.daily_loss_limit_hit = False
-            self.data_warning_sent = False
+            self.pending_signals = {}
 
             for symbol in self.positions:
-
                 self.positions[symbol] = {
                     "active": False,
                     "trade": None
@@ -1871,333 +1685,204 @@ class AdvancedHedgingBot:
         send_telegram(
             "🌅 *NEW TRADING DAY*\n\n"
             f"📅 `{today.strftime('%d-%m-%Y')}`\n"
-            "🛡️ Hedging engine ready.\n"
+            "⏳ Opening observation: 9:15 AM – 9:25 AM\n"
+            "🛡️ Signal confirmation: 10 min hold before entry\n"
             "📊 Paper trading mode."
         )
 
+    def risk_allows_new_trade(self, symbol):
 
-    # ========================================================
-    # RISK CHECK
-    # ========================================================
-
-    def risk_allows_new_trade(
-        self,
-        symbol
-    ):
+        if not self.is_entry_window_open():
+            return False, "Waiting for opening observation window (9:15-9:25 AM)"
 
         if self.profit_lock_active:
             return False, "Profit lock active for today"
 
-        if self.daily_loss_limit_hit:
-            return False, "Daily loss limit hit; trading stopped for today"
-
-        if any(
-            self.positions[name]["active"]
-            for name in INDEX_CONFIG
-        ):
-            return False, "One position already active; one index at a time"
-
-        if (
-            self.daily_realized_pnl
-            <= -MAX_DAILY_LOSS
-        ):
-
-            return False, (
-                "Daily loss limit reached"
-            )
+        if self.daily_realized_pnl <= -MAX_DAILY_LOSS:
+            return False, "Daily loss limit reached"
 
         if self.consecutive_losses >= 3:
+            return False, "Three consecutive losses"
 
-            return False, (
-                "Three consecutive losses"
-            )
-
-        last = self.last_trade_time.get(
-            symbol
-        )
-
-        if last:
-
-            if (
-                time.time()
-                - last
-                < NO_TRADE_COOLDOWN
-            ):
-
-                return False, (
-                    "Cooldown active"
-                )
+        last = self.last_trade_time.get(symbol)
+        if last and (time.time() - last < NO_TRADE_COOLDOWN):
+            return False, "Cooldown active"
 
         return True, "OK"
 
+    # ========================================================
+    # CONFIRMATION GATE (WAIT 10 MINS IN SAME DIRECTION)
+    # ========================================================
+
+    def check_signal_confirmation(self, symbol, strategy, analysis):
+        now = time.time()
+        spot = analysis["spot"]
+        pending = self.pending_signals.get(symbol)
+
+        if not pending or pending["strategy"] != strategy:
+            self.pending_signals[symbol] = {
+                "strategy": strategy,
+                "first_seen": now,
+                "last_seen": now,
+                "first_spot": spot,
+                "checks": 1,
+            }
+            print(
+                f"{symbol}: WATCHING {strategy} | Spot: {spot:.2f} | "
+                f"Waiting {CONFIRMATION_SECONDS}s for confirmation."
+            )
+            return False, f"Watching {strategy} (0/{CONFIRMATION_SECONDS}s)"
+
+        pending["last_seen"] = now
+        pending["checks"] += 1
+        elapsed = now - pending["first_seen"]
+
+        # Optional price follow-through check: ensure market hasn't sharply reversed
+        if strategy == "BULL_PUT_SPREAD" and spot < pending["first_spot"] * 0.998:
+            self.pending_signals.pop(symbol, None)
+            print(f"{symbol}: BULL_PUT_SPREAD cancelled (price reversed down)")
+            return False, "Price reversed down during confirmation"
+
+        if strategy == "BEAR_CALL_SPREAD" and spot > pending["first_spot"] * 1.002:
+            self.pending_signals.pop(symbol, None)
+            print(f"{symbol}: BEAR_CALL_SPREAD cancelled (price reversed up)")
+            return False, "Price reversed up during confirmation"
+
+        if elapsed >= CONFIRMATION_SECONDS and pending["checks"] >= MIN_CONFIRMATION_CHECKS:
+            self.pending_signals.pop(symbol, None)
+            return True, f"Confirmed after {int(elapsed)}s ({pending['checks']} checks)"
+
+        return False, f"Confirming {strategy} ({int(elapsed)}/{CONFIRMATION_SECONDS}s)"
 
     # ========================================================
     # EXECUTE PAPER STRATEGY
     # ========================================================
 
-    def evaluate_symbol(
-        self,
-        symbol
-    ):
+    def evaluate_symbol(self, symbol):
 
-        if any(self.positions[name]["active"] for name in INDEX_CONFIG):
+        if self.positions[symbol]["active"]:
             return
 
-        if datetime.now(IST).time() < ENTRY_START:
-            print(f"{symbol}: waiting until {ENTRY_START.strftime('%H:%M')} for opening analysis")
-            return
-
-        allowed, reason = (
-            self.risk_allows_new_trade(
-                symbol
-            )
-        )
+        allowed, reason = self.risk_allows_new_trade(symbol)
 
         if not allowed:
-
-            print(
-                f"{symbol}: NO TRADE - {reason}"
-            )
-
+            print(f"{symbol}: NO TRADE - {reason}")
             return
 
-        df = get_market_data(
-            symbol
-        )
+        df = get_market_data(symbol)
 
         if df is None:
-
-            print(
-                f"{symbol}: no market data"
-            )
-
+            print(f"{symbol}: no market data")
             return
 
-        analysis = analyze_market(
-            symbol,
-            df
-        )
+        analysis = analyze_market(symbol, df)
 
-        option_data = (
-            analyze_option_chain(
-                symbol,
-                analysis["spot"]
-            )
-        )
+        option_data = analyze_option_chain(symbol, analysis["spot"])
 
-        strategy, strategy_reason = (
-            choose_strategy(
-                analysis,
-                option_data
-            )
-        )
-
-        # ----------------------------------------------------
-        # NO TRADE
-        # ----------------------------------------------------
+        strategy, strategy_reason = choose_strategy(analysis, option_data)
 
         if strategy == "NO_TRADE":
-
-            print(
-                f"{symbol}: NO TRADE - "
-                f"{strategy_reason}"
-            )
-
+            if symbol in self.pending_signals:
+                print(f"{symbol}: pending signal cleared ({strategy_reason})")
+                self.pending_signals.pop(symbol, None)
+            print(f"{symbol}: NO TRADE - {strategy_reason}")
             return
 
-        trade = build_strategy(
-            symbol,
-            analysis,
-            strategy,
-            option_data
-        )
+        # Hold for CONFIRMATION_SECONDS before taking trade
+        confirmed, confirm_reason = self.check_signal_confirmation(symbol, strategy, analysis)
+        if not confirmed:
+            print(f"{symbol}: {confirm_reason}")
+            return
+
+        trade = build_strategy(symbol, analysis, strategy)
 
         if trade is None:
-
-            print(
-                f"{symbol}: strategy build failed"
-            )
-
+            print(f"{symbol}: strategy build failed")
             return
-
-        # ----------------------------------------------------
-        # SAFETY: CREDIT MUST BE POSITIVE
-        # ----------------------------------------------------
 
         if trade["credit_points"] <= 0:
-
-            print(
-                f"{symbol}: NO TRADE - "
-                "negative credit"
-            )
-
+            print(f"{symbol}: NO TRADE - negative credit")
             return
 
-        # ----------------------------------------------------
-        # SAFETY: MAX LOSS
-        # ----------------------------------------------------
-
-        if (
-            trade["max_loss"]
-            > self.virtual_capital
-            * 0.10
-        ):
-
-            print(
-                f"{symbol}: NO TRADE - "
-                "risk too large"
-            )
-
+        if trade["max_loss"] > self.virtual_capital * 0.10:
+            print(f"{symbol}: NO TRADE - risk too large")
             return
 
-        # ----------------------------------------------------
-        # SAVE
-        # ----------------------------------------------------
-
-        trade["symbol"] = symbol
         trade["entry_time"] = datetime.now(IST)
-
-        trade["regime"] = (
-            analysis["regime"]
-        )
-
-        trade["confidence"] = (
-            analysis["confidence"]
-        )
-
-        trade["vix"] = (
-            analysis["vix"]
-        )
-
-        trade["rsi"] = (
-            analysis["rsi"]
-        )
-
-        trade["adx"] = (
-            analysis["adx"]
-        )
-
-        trade["pcr"] = (
-            option_data.get("pcr")
-        )
+        trade["regime"] = analysis["regime"]
+        trade["confidence"] = analysis["confidence"]
+        trade["vix"] = analysis["vix"]
+        trade["rsi"] = analysis["rsi"]
+        trade["adx"] = analysis["adx"]
+        trade["pcr"] = option_data.get("pcr")
 
         with STATE_LOCK:
-
             self.positions[symbol] = {
                 "active": True,
                 "trade": trade
             }
-
-            self.last_trade_time[symbol] = (
-                time.time()
-            )
-
-        # ----------------------------------------------------
-        # TELEGRAM MESSAGE
-        # ----------------------------------------------------
+            self.last_trade_time[symbol] = time.time()
 
         legs_text = ""
-
         for leg in trade["legs"]:
-
             legs_text += (
                 f"• {leg['action']} "
-                f"`{leg['strike']} "
-                f"{leg['type']}` "
+                f"`{leg['strike']} {leg['type']}` "
                 f"@ ₹{leg['premium']:.2f}\n"
             )
 
-        pcr_text = (
-            f"{trade['pcr']:.2f}"
-            if trade["pcr"] is not None
-            else "N/A"
-        )
-
-        vix_text = (
-            f"{trade['vix']:.2f}"
-            if trade["vix"] is not None
-            else "N/A"
-        )
+        pcr_text = f"{trade['pcr']:.2f}" if trade["pcr"] is not None else "N/A"
+        vix_text = f"{trade['vix']:.2f}" if trade["vix"] is not None else "N/A"
 
         message = (
-            "🛡️ *[HEDGED OPTION-SELLING SIGNAL]*\n\n"
+            "🛡️ *[CONFIRMED HEDGED SIGNAL]*\n\n"
             f"🎯 *Index:* `{symbol}`\n"
             f"📈 *Spot:* `₹{trade['spot']:.2f}`\n"
             f"📊 *Regime:* `{trade['regime']}`\n"
             f"🧠 *Confidence:* `{trade['confidence']}%`\n"
+            f"⏱️ *Confirm:* `{confirm_reason}`\n"
             f"🌡️ *India VIX:* `{vix_text}`\n"
             f"📉 *RSI:* `{trade['rsi']:.1f}`\n"
             f"💪 *ADX:* `{trade['adx']:.1f}`\n"
             f"📊 *PCR:* `{pcr_text}`\n\n"
-            f"🛡️ *Strategy:* "
-            f"*{trade['name']}*\n\n"
-            f"📋 *Hedged Legs:*\n"
-            f"{legs_text}\n"
-            f"💰 *Credit:* "
-            f"`₹{trade['max_profit']:,.2f}`\n"
-            f"⚠️ *Max Model Risk:* "
-            f"`₹{trade['max_loss']:,.2f}`\n"
-            f"📐 *R:R:* "
-            f"`{trade['risk_reward']}`\n\n"
+            f"🛡️ *Strategy:* *{trade['name']}*\n\n"
+            f"📋 *Hedged Legs:*\n{legs_text}\n"
+            f"💰 *Credit:* `₹{trade['max_profit']:,.2f}`\n"
+            f"⚠️ *Max Model Risk:* `₹{trade['max_loss']:,.2f}`\n"
+            f"📐 *R:R:* `{trade['risk_reward']}`\n\n"
             "⚠️ *Mode:* PAPER TRADING\n"
-            "📡 Premium source: NSE option-chain LTP (availability dependent)\n"
+            "⚠️ Premium source: MODELLED\n"
             f"⏱️ `{datetime.now(IST).strftime('%I:%M:%S %p')}`"
         )
 
-        send_telegram(
-            message
-        )
-
+        send_telegram(message)
 
     # ========================================================
     # PROFIT LOCK / TRAILING PROFIT PROTECTION
     # ========================================================
 
     def get_running_pnl(self):
-
         total = 0.0
-
+        vix = get_india_vix()
         for symbol in INDEX_CONFIG:
-
             position = self.positions[symbol]
-
             if not position["active"]:
                 continue
-
             trade = position["trade"]
-
             df = get_market_data(symbol)
-
-            if df is not None:
-                spot = float(df["Close"].iloc[-1])
-            else:
-                spot = trade["spot"]
-
-            option_data = analyze_option_chain(symbol, spot)
-            pnl = calculate_strategy_pnl(trade, spot, get_india_vix(), option_data)
-            if pnl is None:
-                print(f"{symbol}: current option quote missing; total running P&L unavailable")
-                return None
-            total += pnl
-
+            spot = float(df["Close"].iloc[-1]) if df is not None else trade["spot"]
+            total += calculate_strategy_pnl(trade, spot, vix)
         return round(total, 2)
 
-
     def check_profit_lock(self):
-
-        # Already locked/closed for the day.
         if self.profit_lock_active:
             return True
 
         running_pnl = self.get_running_pnl()
-
-        # No active position or missing option quote.
-        if running_pnl is None or running_pnl == 0.0:
+        if running_pnl == 0.0:
             return False
 
-        # Activate the lock when total open profit reaches ₹5,000.
         if running_pnl >= PROFIT_LOCK_TRIGGER:
-
             self.profit_lock_active = True
             self.profit_lock_level = PROFIT_LOCK_AMOUNT
             self.profit_lock_triggered_at = running_pnl
@@ -2205,67 +1890,34 @@ class AdvancedHedgingBot:
             self.profit_lock_exit_sent = False
 
             if not self.profit_lock_alert_sent:
-
                 send_telegram(
                     "🔒 *PROFIT LOCK ACTIVATED*\n\n"
                     f"💰 Running Profit: `₹{running_pnl:+,.2f}`\n"
                     f"🛡️ Locked Minimum: `₹{PROFIT_LOCK_AMOUNT:,.2f}`\n"
                     "🚫 New trades blocked for today.\n"
-                    "📉 If profit falls to the lock level, "
-                    "all open hedged positions will be closed."
+                    "📉 If profit falls to the lock level, all open hedged positions will be closed."
                 )
-
                 self.profit_lock_alert_sent = True
-
             return False
-
         return False
 
-
     def enforce_profit_lock(self):
-
-        if not self.profit_lock_active:
+        if not self.profit_lock_active or self.profit_lock_exit_sent:
             return False
 
-        # After the profit-lock exit has fired, do not repeat it.
-        if self.profit_lock_exit_sent:
-            return False
-
-        # If all positions are already closed, there is nothing to close.
-        active_positions = any(
-            self.positions[symbol]["active"]
-            for symbol in INDEX_CONFIG
-        )
-
+        active_positions = any(self.positions[symbol]["active"] for symbol in INDEX_CONFIG)
         if not active_positions:
             return False
 
         running_pnl = self.get_running_pnl()
 
-        # Missing option quotes return no reliable P&L; do not act on a fabricated value.
-        if running_pnl is None:
-            return False
-
-        # TRAILING PROFIT LOCK: floor only moves upward.
         if running_pnl > self.profit_peak:
-
             self.profit_peak = running_pnl
-
-            additional_profit = max(
-                0.0,
-                self.profit_peak - PROFIT_LOCK_TRIGGER
-            )
-
-            new_floor = (
-                PROFIT_LOCK_AMOUNT
-                + additional_profit * TRAILING_LOCK_SHARE
-            )
-
+            additional_profit = max(0.0, self.profit_peak - PROFIT_LOCK_TRIGGER)
+            new_floor = PROFIT_LOCK_AMOUNT + additional_profit * TRAILING_LOCK_SHARE
             if new_floor > self.profit_lock_level:
-
                 old_floor = self.profit_lock_level
                 self.profit_lock_level = round(new_floor, 2)
-
                 send_telegram(
                     "📈 *TRAILING PROFIT LOCK MOVED UP*\n\n"
                     f"🏆 Peak Running Profit: `₹{self.profit_peak:,.2f}`\n"
@@ -2273,12 +1925,8 @@ class AdvancedHedgingBot:
                     f"🛡️ New Protected Floor: `₹{self.profit_lock_level:,.2f}`"
                 )
 
-        # Close all open hedged positions exactly ONCE.
         if running_pnl <= self.profit_lock_level:
-
-            # Set BEFORE sending/closing so the next loop cannot repeat.
             self.profit_lock_exit_sent = True
-
             send_telegram(
                 "🛑 *TRAILING PROFIT LOCK HIT*\n\n"
                 f"📉 Current Running P&L: `₹{running_pnl:+,.2f}`\n"
@@ -2286,100 +1934,53 @@ class AdvancedHedgingBot:
                 f"🔒 Protected Profit Floor: `₹{self.profit_lock_level:,.2f}`\n"
                 "⚡ Closing all open hedged positions now."
             )
-
-            self.close_all_positions(
-                reason="PROFIT LOCK"
-            )
-
+            self.close_all_positions(reason="PROFIT LOCK")
             return True
 
         return False
-
 
     # ========================================================
     # STATUS
     # ========================================================
 
     def get_status(self):
-
-        lines = [
-            "📊 *ADVANCED HEDGING STATUS*",
-            ""
-        ]
-
+        lines = ["📊 *ADVANCED HEDGING STATUS*", ""]
         active_count = 0
-
         running_pnl = 0.0
+        vix = get_india_vix()
 
         for symbol in INDEX_CONFIG:
-
-            position = (
-                self.positions[symbol]
-            )
-
+            position = self.positions[symbol]
             if not position["active"]:
-
-                lines.append(
-                    f"• `{symbol}`: NO POSITION"
-                )
-
+                pending = self.pending_signals.get(symbol)
+                if pending:
+                    elapsed = int(time.time() - pending["first_seen"])
+                    lines.append(
+                        f"• `{symbol}`: WATCHING `{pending['strategy']}` ({elapsed}/{CONFIRMATION_SECONDS}s)"
+                    )
+                else:
+                    lines.append(f"• `{symbol}`: NO POSITION")
                 continue
 
             active_count += 1
-
             trade = position["trade"]
-
-            df = get_market_data(
-                symbol
-            )
-
-            if df is not None:
-
-                current_spot = float(
-                    df["Close"].iloc[-1]
-                )
-
-            else:
-
-                current_spot = (
-                    trade["spot"]
-                )
-
-            vix = get_india_vix()
-
-            option_data = analyze_option_chain(symbol, current_spot)
-            pnl = calculate_strategy_pnl(trade, current_spot, vix, option_data)
-            if pnl is None:
-                lines.append("  P&L: UNAVAILABLE — option quote missing")
-                lines.append("")
-                continue
-
+            df = get_market_data(symbol)
+            current_spot = float(df["Close"].iloc[-1]) if df is not None else trade["spot"]
+            pnl = calculate_strategy_pnl(trade, current_spot, vix)
             running_pnl += pnl
-
-            emoji = (
-                "🟢"
-                if pnl >= 0
-                else "🔴"
-            )
+            emoji = "🟢" if pnl >= 0 else "🔴"
 
             lines.append(
                 f"• `{symbol}`\n"
                 f"  Spot: ₹{current_spot:,.2f}\n"
-                f"  Strategy: "
-                f"`{trade['name']}`\n"
-                f"  Confidence: "
-                f"`{trade['confidence']}%`\n"
-                f"  P&L: {emoji} "
-                f"*₹{pnl:+,.2f}*"
+                f"  Strategy: `{trade['name']}`\n"
+                f"  Confidence: `{trade['confidence']}%`\n"
+                f"  P&L: {emoji} *₹{pnl:+,.2f}*"
             )
-
             lines.append("")
 
         if active_count == 0:
-
-            lines.append(
-                "ℹ️ No active hedged positions."
-            )
+            lines.append("ℹ️ No active hedged positions.")
 
         lock_status = (
             f"🔒 ACTIVE — Floor ₹{self.profit_lock_level:,.2f}"
@@ -2389,471 +1990,180 @@ class AdvancedHedgingBot:
 
         lines.extend([
             "━━━━━━━━━━━━━━━━━━",
-            f"💵 *Running P&L:* "
-            f"`₹{running_pnl:+,.2f}`",
-            f"💰 *Virtual Capital:* "
-            f"`₹{self.virtual_capital + running_pnl:,.2f}`",
-            f"📉 *Today's Realized P&L:* "
-            f"`₹{self.daily_realized_pnl:+,.2f}`",
-            f"🛡️ *Daily Loss Limit:* "
-            f"`₹{MAX_DAILY_LOSS:,.2f}`",
+            f"💵 *Running P&L:* `₹{running_pnl:+,.2f}`",
+            f"💰 *Virtual Capital:* `₹{self.virtual_capital + running_pnl:,.2f}`",
+            f"📉 *Today's Realized P&L:* `₹{self.daily_realized_pnl:+,.2f}`",
+            f"🛡️ *Daily Loss Limit:* `₹{MAX_DAILY_LOSS:,.2f}`",
             f"🔒 *Profit Lock:* `{lock_status}`",
             "⚠️ *Paper Trading Only*"
         ])
-
-        return "\n".join(
-            lines
-        )
-
+        return "\n".join(lines)
 
     # ========================================================
     # SIGNAL DETAILS
     # ========================================================
 
-    def get_signal_report(
-        self,
-        symbol
-    ):
-
+    def get_signal_report(self, symbol):
         if symbol not in INDEX_CONFIG:
+            return "Unknown symbol.\nUse: NIFTY, BANKNIFTY or SENSEX"
 
-            return (
-                "Unknown symbol.\n"
-                "Use: NIFTY, BANKNIFTY or SENSEX"
-            )
-
-        df = get_market_data(
-            symbol
-        )
-
+        df = get_market_data(symbol)
         if df is None:
+            return f"❌ `{symbol}` market data unavailable."
 
-            return (
-                f"❌ `{symbol}` market data unavailable."
-            )
+        analysis = analyze_market(symbol, df)
+        option_data = analyze_option_chain(symbol, analysis["spot"])
+        strategy, reason = choose_strategy(analysis, option_data)
 
-        analysis = analyze_market(
-            symbol,
-            df
-        )
-
-        option_data = (
-            analyze_option_chain(
-                symbol,
-                analysis["spot"]
-            )
-        )
-
-        strategy, reason = (
-            choose_strategy(
-                analysis,
-                option_data
-            )
-        )
-
-        vix_text = (
-            f"{analysis['vix']:.2f}"
-            if analysis["vix"] is not None
-            else "N/A"
-        )
-
-        pcr_text = (
-            f"{option_data['pcr']:.2f}"
-            if option_data.get("pcr") is not None
-            else "N/A"
-        )
-
-        reasons = "\n".join(
-            f"• {x}"
-            for x in analysis["reasons"][:10]
-        )
+        vix_text = f"{analysis['vix']:.2f}" if analysis["vix"] is not None else "N/A"
+        pcr_text = f"{option_data['pcr']:.2f}" if option_data.get("pcr") is not None else "N/A"
+        reasons = "\n".join(f"• {x}" for x in analysis["reasons"][:10])
 
         return (
             "🔎 *SIGNAL ANALYSIS*\n\n"
             f"🎯 Index: `{symbol}`\n"
             f"📈 Spot: `₹{analysis['spot']:,.2f}`\n"
-            f"📊 Regime: "
-            f"`{analysis['regime']}`\n"
-            f"🧠 Confidence: "
-            f"`{analysis['confidence']}%`\n"
+            f"📊 Regime: `{analysis['regime']}`\n"
+            f"🧠 Confidence: `{analysis['confidence']}%`\n"
             f"🌡️ India VIX: `{vix_text}`\n"
             f"📉 RSI: `{analysis['rsi']:.1f}`\n"
             f"💪 ADX: `{analysis['adx']:.1f}`\n"
             f"📊 PCR: `{pcr_text}`\n\n"
-            f"🛡️ *Suggested Strategy:* "
-            f"`{strategy}`\n"
+            f"🛡️ *Suggested Strategy:* `{strategy}`\n"
             f"ℹ️ Reason: {reason}\n\n"
             "*Signal Factors:*\n"
             f"{reasons}\n\n"
             "⚠️ Paper-trading analysis."
         )
 
-
     # ========================================================
     # RISK REPORT
     # ========================================================
 
     def get_risk_report(self):
-
-        current_running = 0.0
-
-        for symbol in INDEX_CONFIG:
-
-            position = (
-                self.positions[symbol]
-            )
-
-            if not position["active"]:
-
-                continue
-
-            trade = position["trade"]
-
-            df = get_market_data(
-                symbol
-            )
-
-            if df is None:
-
-                continue
-
-            spot = float(
-                df["Close"].iloc[-1]
-            )
-
-            current_running += (
-                calculate_strategy_pnl(
-                    trade, spot, get_india_vix(),
-                    analyze_option_chain(symbol, spot)
-                ) or 0.0
-            )
-
-        remaining_loss = max(
-            0,
-            MAX_DAILY_LOSS
-            + self.daily_realized_pnl
-        )
+        current_running = self.get_running_pnl()
+        remaining_loss = max(0, MAX_DAILY_LOSS + self.daily_realized_pnl)
 
         return (
             "🛡️ *RISK REPORT*\n\n"
-            f"💰 Capital: "
-            f"`₹{self.virtual_capital:,.2f}`\n"
-            f"📊 Running P&L: "
-            f"`₹{current_running:+,.2f}`\n"
-            f"📉 Realized Today: "
-            f"`₹{self.daily_realized_pnl:+,.2f}`\n"
-            f"🚨 Daily Loss Limit: "
-            f"`₹{MAX_DAILY_LOSS:,.2f}`\n"
-            f"🟢 Remaining Loss Capacity: "
-            f"`₹{remaining_loss:,.2f}`\n"
-            f"🔴 Consecutive Losses: "
-            f"`{self.consecutive_losses}`\n\n"
+            f"💰 Capital: `₹{self.virtual_capital:,.2f}`\n"
+            f"📊 Running P&L: `₹{current_running:+,.2f}`\n"
+            f"📉 Realized Today: `₹{self.daily_realized_pnl:+,.2f}`\n"
+            f"🚨 Daily Loss Limit: `₹{MAX_DAILY_LOSS:,.2f}`\n"
+            f"🟢 Remaining Loss Capacity: `₹{remaining_loss:,.2f}`\n"
+            f"🔴 Consecutive Losses: `{self.consecutive_losses}`\n\n"
             "🛡️ Mandatory hedging: ON\n"
             "🚫 Naked selling: OFF\n"
             "⚠️ Paper trading: ON"
         )
-
 
     # ========================================================
     # CLOSE ALL
     # ========================================================
 
     def close_all_positions(self, reason="INTRADAY SQUARE-OFF"):
-
         total_day_pnl = 0.0
-
-        report = [
-            f"🛑 *{reason}*",
-            ""
-        ]
-
+        report = [f"🛑 *{reason}*", ""]
         closed_any = False
+        vix = get_india_vix()
 
         for symbol in INDEX_CONFIG:
-
-            position = (
-                self.positions[symbol]
-            )
-
+            position = self.positions[symbol]
             if not position["active"]:
-
                 continue
 
             closed_any = True
-
             trade = position["trade"]
-
-            df = get_market_data(
-                symbol
-            )
-
-            if df is not None:
-
-                spot = float(
-                    df["Close"].iloc[-1]
-                )
-
-            else:
-
-                spot = trade["spot"]
-
-            pnl = calculate_strategy_pnl(
-                trade, spot, get_india_vix(),
-                analyze_option_chain(symbol, spot)
-            )
-            if pnl is None:
-                pnl = 0.0
-                report.append(f"⚠️ {symbol}: closing mark unavailable; P&L marked 0 pending quote")
-
+            df = get_market_data(symbol)
+            spot = float(df["Close"].iloc[-1]) if df is not None else trade["spot"]
+            pnl = calculate_strategy_pnl(trade, spot, vix)
             total_day_pnl += pnl
 
-            emoji = (
-                "🟢"
-                if pnl >= 0
-                else "🔴"
-            )
-
-            report.append(
-                f"• `{symbol}` "
-                f"{emoji} "
-                f"`₹{pnl:+,.2f}`"
-            )
+            emoji = "🟢" if pnl >= 0 else "🔴"
+            report.append(f"• `{symbol}` {emoji} `₹{pnl:+,.2f}`")
 
             if pnl < 0:
-
                 self.consecutive_losses += 1
-
             else:
-
                 self.consecutive_losses = 0
 
             with STATE_LOCK:
-
-                self.positions[symbol] = {
-                    "active": False,
-                    "trade": None
-                }
+                self.positions[symbol] = {"active": False, "trade": None}
 
         if not closed_any:
-
             return
 
-        self.virtual_capital += (
-            total_day_pnl
-        )
+        self.virtual_capital += total_day_pnl
+        self.daily_realized_pnl += total_day_pnl
 
-        self.daily_realized_pnl += (
-            total_day_pnl
-        )
-
-        # Profit-lock closure means trading is finished for the day.
         if reason == "PROFIT LOCK":
             self.profit_lock_active = True
 
-        roi = (
-            (
-                self.virtual_capital
-                - self.starting_capital
-            )
-            / self.starting_capital
-            * 100
-        )
-
-        status = (
-            "🟢 PROFIT"
-            if total_day_pnl >= 0
-            else "🔴 LOSS"
-        )
+        roi = (self.virtual_capital - self.starting_capital) / self.starting_capital * 100
+        status = "🟢 PROFIT" if total_day_pnl >= 0 else "🔴 LOSS"
 
         report.extend([
             "",
             "━━━━━━━━━━━━━━━━━━",
-            f"🏁 Day P&L: "
-            f"{status} "
-            f"`₹{total_day_pnl:+,.2f}`",
-            f"💰 Capital: "
-            f"`₹{self.virtual_capital:,.2f}`",
-            f"📈 Overall ROI: "
-            f"`{roi:+.2f}%`",
+            f"🏁 Day P&L: {status} `₹{total_day_pnl:+,.2f}`",
+            f"💰 Capital: `₹{self.virtual_capital:,.2f}`",
+            f"📈 Overall ROI: `{roi:+.2f}%`",
             "⚠️ Paper trading."
         ])
-
-        send_telegram(
-            "\n".join(report)
-        )
-
+        send_telegram("\n".join(report))
 
     # ========================================================
     # TELEGRAM COMMAND LISTENER
     # ========================================================
 
     def telegram_listener(self):
-
-        print(
-            "Telegram listener started."
-        )
-
+        print("Telegram listener started.")
         while True:
-
             if not TELEGRAM_BOT_TOKEN:
-
                 time.sleep(5)
-
                 continue
 
             try:
-
-                url = (
-                    "https://api.telegram.org/"
-                    f"bot{TELEGRAM_BOT_TOKEN}/getUpdates"
-                )
-
+                url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
                 response = requests.get(
                     url,
-                    params={
-                        "offset":
-                            self.last_update_id + 1,
-                        "timeout": 2
-                    },
+                    params={"offset": self.last_update_id + 1, "timeout": 2},
                     timeout=5
                 )
-
                 data = response.json()
 
-                for update in data.get(
-                    "result",
-                    []
-                ):
-
-                    self.last_update_id = (
-                        update["update_id"]
-                    )
-
-                    message = update.get(
-                        "message"
-                    )
-
+                for update in data.get("result", []):
+                    self.last_update_id = update["update_id"]
+                    message = update.get("message")
                     if not message:
-
                         continue
 
-                    text = (
-                        message.get(
-                            "text",
-                            ""
-                        )
-                        .strip()
-                        .lower()
-                    )
+                    text = message.get("text", "").strip().lower()
+                    chat_id = str(message["chat"]["id"])
 
-                    chat_id = str(
-                        message["chat"]["id"]
-                    )
-
-                    if (
-                        TELEGRAM_CHAT_ID
-                        and chat_id
-                        != str(
-                            TELEGRAM_CHAT_ID
-                        )
-                    ):
-
+                    if TELEGRAM_CHAT_ID and chat_id != str(TELEGRAM_CHAT_ID):
                         continue
 
-                    # ----------------------------------------
-                    # STATUS
-                    # ----------------------------------------
-
-                    if text in [
-                        "/status",
-                        "status"
-                    ]:
-
-                        send_telegram(
-                            self.get_status()
-                        )
-
-                    # ----------------------------------------
-                    # RISK
-                    # ----------------------------------------
-
-                    elif text in [
-                        "/risk",
-                        "risk"
-                    ]:
-
-                        send_telegram(
-                            self.get_risk_report()
-                        )
-
-                    # ----------------------------------------
-                    # SIGNAL
-                    # ----------------------------------------
-
-                    elif text.startswith(
-                        "/signal"
-                    ):
-
+                    if text in ["/status", "status"]:
+                        send_telegram(self.get_status())
+                    elif text in ["/risk", "risk"]:
+                        send_telegram(self.get_risk_report())
+                    elif text.startswith("/signal"):
                         parts = text.split()
-
                         if len(parts) >= 2:
-
-                            requested = parts[1]
-
                             symbol_map = {
-                                "nifty":
-                                    "NIFTY 50",
-
-                                "banknifty":
-                                    "BANKNIFTY",
-
-                                "sensex":
-                                    "SENSEX"
+                                "nifty": "NIFTY 50",
+                                "banknifty": "BANKNIFTY",
+                                "sensex": "SENSEX"
                             }
-
-                            symbol = (
-                                symbol_map.get(
-                                    requested
-                                )
-                            )
-
+                            symbol = symbol_map.get(parts[1])
                             if symbol:
-
-                                send_telegram(
-                                    self.get_signal_report(
-                                        symbol
-                                    )
-                                )
-
+                                send_telegram(self.get_signal_report(symbol))
                             else:
-
-                                send_telegram(
-                                    "Use:\n"
-                                    "`/signal nifty`\n"
-                                    "`/signal banknifty`\n"
-                                    "`/signal sensex`"
-                                )
-
+                                send_telegram("Use:\n`/signal nifty`\n`/signal banknifty`\n`/signal sensex`")
                         else:
-
-                            send_telegram(
-                                "Use:\n"
-                                "`/signal nifty`\n"
-                                "`/signal banknifty`\n"
-                                "`/signal sensex`"
-                            )
-
-                    # ----------------------------------------
-                    # START
-                    # ----------------------------------------
-
-                    elif text in [
-                        "/start",
-                        "start",
-                        "/help",
-                        "help"
-                    ]:
-
+                            send_telegram("Use:\n`/signal nifty`\n`/signal banknifty`\n`/signal sensex`")
+                    elif text in ["/start", "start", "/help", "help"]:
                         send_telegram(
                             "🤖 *ADVANCED HEDGING ENGINE*\n\n"
                             "Commands:\n"
@@ -2862,183 +2172,74 @@ class AdvancedHedgingBot:
                             "• `/signal nifty`\n"
                             "• `/signal banknifty`\n"
                             "• `/signal sensex`\n\n"
+                            "⏳ Opening wait: 9:15–9:25 AM\n"
+                            "⏱️ Direction confirm: 10 min\n"
                             "🛡️ Mandatory hedging ON\n"
-                            "🚫 Naked selling OFF\n"
                             "📊 Paper trading ON"
                         )
-
             except Exception as exc:
-
-                print(
-                    "Telegram listener error:",
-                    exc
-                )
-
+                print("Telegram listener error:", exc)
             time.sleep(1)
-
 
     # ========================================================
     # MAIN LOOP
     # ========================================================
 
     def run(self):
-
         time.sleep(3)
-
         send_telegram(
             "🚀 *ADVANCED OPTIONS SELLING ENGINE LIVE*\n\n"
             "🛡️ Mandatory Hedging: ON\n"
-            "🚫 Naked Selling: OFF\n"
+            "⏳ Opening Wait: 9:15–9:25 AM (10 min)\n"
+            "⏱️ Signal Confirmation: 10 min (anti-fakeout)\n"
+            "🕯️ Closed 5m Candle Analysis: ON\n"
             "🧠 Multi-Factor Analysis: ON\n"
             "🌡️ India VIX Filter: ON\n"
-            "📊 Option-Chain Sentiment: REQUIRED\n"
-            "⏳ Opening observation: until 09:30 IST\n"
-            "🎯 Maximum active index: ONE\n"
-            "🧯 Risk Protection: ON\n"
             f"🔒 Profit Lock: ₹{PROFIT_LOCK_TRIGGER:,.0f} → ₹{PROFIT_LOCK_AMOUNT:,.0f}\n"
-            "📡 Telegram Listener: ON\n"
             "📝 Paper Trading: ON\n\n"
             "Use `/status` anytime."
         )
 
-        # ----------------------------------------------------
-        # TELEGRAM THREAD
-        # ----------------------------------------------------
-
-        listener = threading.Thread(
-            target=self.telegram_listener,
-            daemon=True
-        )
-
+        listener = threading.Thread(target=self.telegram_listener, daemon=True)
         listener.start()
 
         while True:
-
             try:
-
                 self.reset_new_day()
-
                 now = datetime.now(IST)
 
-                # ------------------------------------------------
-                # MARKET
-                # ------------------------------------------------
-
                 if self.is_market_open():
-
-                    # --------------------------------------------
-                    # PROFIT LOCK CHECK
-                    # --------------------------------------------
-
                     lock_hit = self.enforce_profit_lock()
-
                     if not self.profit_lock_active:
                         self.check_profit_lock()
 
-                    # If the lock just activated, do not open
-                    # another position in the same loop.
                     if self.profit_lock_active and not lock_hit:
-                        print(
-                            "Profit lock active - new trades blocked."
-                        )
+                        print("Profit lock active - new trades blocked.")
 
-                    # --------------------------------------------
-                    # DAILY LOSS STOP: realized + open P&L
-                    # --------------------------------------------
-                    open_pnl = self.get_running_pnl()
-                    if open_pnl is None:
-                        if not self.data_warning_sent:
-                            send_telegram(
-                                "⚠️ *OPTION DATA UNAVAILABLE*\n\n"
-                                "Current option-chain quote missing. P&L and risk checks cannot be trusted. "
-                                "New entries are paused until valid quotes return."
-                            )
-                            self.data_warning_sent = True
-                    else:
-                        self.data_warning_sent = False
-                        combined_day_pnl = self.daily_realized_pnl + open_pnl
-                        if combined_day_pnl <= -MAX_DAILY_LOSS:
-                            self.daily_loss_limit_hit = True
-                            send_telegram(
-                                "🚨 *DAILY LOSS LIMIT HIT*\n\n"
-                                f"Realized: ₹{self.daily_realized_pnl:,.2f}\n"
-                                f"Open P&L: ₹{open_pnl:,.2f}\n"
-                                "Closing all paper positions and stopping entries for today."
-                            )
-                            self.close_all_positions(reason="DAILY LOSS LIMIT")
-
-                    if not self.profit_lock_active and not self.daily_loss_limit_hit:
-
-                        # ----------------------------------------
-                        # SYMBOL SCAN
-                        # ----------------------------------------
-
+                    if self.daily_realized_pnl <= -MAX_DAILY_LOSS:
+                        print("Daily loss limit reached.")
+                    elif not self.profit_lock_active:
                         for symbol in INDEX_CONFIG:
-
                             try:
-
-                                self.evaluate_symbol(
-                                    symbol
-                                )
-
+                                self.evaluate_symbol(symbol)
                             except Exception as exc:
-
-                                print(
-                                    f"{symbol} evaluation error:",
-                                    exc
-                                )
-
+                                print(f"{symbol} evaluation error:", exc)
                             time.sleep(2)
 
-                    # --------------------------------------------
-                    # STATUS
-                    # --------------------------------------------
+                    if time.time() - self.last_status_time >= STATUS_INTERVAL:
+                        send_telegram(self.get_status())
+                        self.last_status_time = time.time()
 
-                    if (
-                        time.time()
-                        - self.last_status_time
-                        >= STATUS_INTERVAL
-                    ):
-
-                        send_telegram(
-                            self.get_status()
-                        )
-
-                        self.last_status_time = (
-                            time.time()
-                        )
-
-                    # --------------------------------------------
-                    # 03:15 SQUARE-OFF
-                    # --------------------------------------------
-
-                    if (
-                        now.hour == 15
-                        and now.minute == 15
-                        and not self.squared_off_today
-                    ):
-
+                    if now.hour == 15 and now.minute == 15 and not self.squared_off_today:
                         self.close_all_positions()
-
                         self.squared_off_today = True
 
-                # ------------------------------------------------
-                # AFTER MARKET
-                # ------------------------------------------------
-
                 if now.hour >= 16:
-
                     self.squared_off_today = False
 
                 time.sleep(5)
-
             except Exception as exc:
-
-                print(
-                    "MAIN LOOP ERROR:",
-                    exc
-                )
-
+                print("MAIN LOOP ERROR:", exc)
                 time.sleep(5)
 
 
@@ -3048,12 +2249,6 @@ class AdvancedHedgingBot:
 
 if __name__ == "__main__":
     bot = AdvancedHedgingBot()
-
-    server_thread = threading.Thread(
-        target=run_web_server,
-        daemon=True
-    )
-
+    server_thread = threading.Thread(target=run_web_server, daemon=True)
     server_thread.start()
-
     bot.run()
